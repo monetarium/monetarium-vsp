@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"strings"
 
 	"github.com/decred/slog"
 	"github.com/jrick/bitset"
@@ -29,11 +30,42 @@ const (
 	// we dont need to import the whole package.
 	ErrRPCDuplicateTx = -40
 	ErrNoTxInfo       = -5
+
+	errRPCMisc            = -1
+	errRPCDeserialization = -22
 )
 
 // ErrOrphan error string is defined in mond/internal/mempool. Copied here
 // because it is not exported.
 var ErrOrphan = regexp.MustCompile(`orphan transaction \w+ references output \w+:\d+ of unknown or fully-spent transaction`)
+
+// IsNoTxInfo returns true if err is mond answering that it does not know the
+// requested transaction.
+func IsNoTxInfo(err error) bool {
+	var e *wsrpc.Error
+	return errors.As(err, &e) && e.Code == ErrNoTxInfo
+}
+
+// IsTxRejected returns true if an error from SendRawTransaction is mond refusing
+// the transaction. It returns false if mond could not be reached or failed to
+// process the transaction, in which case the same transaction may be accepted
+// later, or may even have been accepted already.
+func IsTxRejected(err error) bool {
+	var e *wsrpc.Error
+	if !errors.As(err, &e) {
+		return false
+	}
+	switch e.Code {
+	case errRPCMisc:
+		// Any violation of a mempool or consensus rule.
+		return true
+	case errRPCDeserialization:
+		// Either the transaction can not be decoded, or mond had an unexpected
+		// internal failure, which it reports with this prefix.
+		return !strings.HasPrefix(e.Message, "rejected: ")
+	}
+	return false
+}
 
 // MondRPC provides methods for calling mond JSON-RPCs without exposing the details
 // of JSON encoding.
@@ -163,6 +195,17 @@ func (c *MondRPC) getInfo() (*mondtypes.InfoChainResult, error) {
 	return &info, nil
 }
 
+// IsSynced uses getblockchaininfo RPC to check that mond has caught up with the
+// network. Before that, mined transactions can be unknown to mond.
+func (c *MondRPC) IsSynced() (bool, error) {
+	var info mondtypes.GetBlockChainInfoResult
+	err := c.Call(context.TODO(), "getblockchaininfo", &info)
+	if err != nil {
+		return false, err
+	}
+	return !info.InitialBlockDownload, nil
+}
+
 // GetRawTransaction uses getrawtransaction RPC to retrieve details about the
 // transaction with the provided hash.
 func (c *MondRPC) GetRawTransaction(txHash string) (*mondtypes.TxRawResult, error) {
@@ -196,8 +239,8 @@ func (c *MondRPC) SendRawTransaction(txHex string) error {
 		// Ignore errors caused by the transaction already existing in the
 		// mempool or in a mined block.
 
-		// Error code -40 (ErrRPCDuplicateTx) is completely ignorable because it
-		// indicates that mond definitely already has this transaction.
+		// Error code -40 (ErrRPCDuplicateTx) is ignorable because it indicates
+		// that mond already has this transaction, or that it was mined recently.
 		var e *wsrpc.Error
 		if errors.As(err, &e) && e.Code == ErrRPCDuplicateTx {
 			return nil
@@ -206,9 +249,17 @@ func (c *MondRPC) SendRawTransaction(txHex string) error {
 		// Errors about orphan/spent outputs indicate that mond *might* already
 		// have this transaction. Use getrawtransaction to confirm.
 		if ErrOrphan.MatchString(err.Error()) {
-			_, getErr := c.GetRawTransaction(txHex)
+			var tx wire.MsgTx
+			decodeErr := tx.Deserialize(hex.NewDecoder(strings.NewReader(txHex)))
+			if decodeErr != nil {
+				return err
+			}
+			_, getErr := c.GetRawTransaction(tx.TxHash().String())
 			if getErr == nil {
 				return nil
+			}
+			if !IsNoTxInfo(getErr) {
+				return fmt.Errorf("could not check if mond already has tx: %w", getErr)
 			}
 		}
 

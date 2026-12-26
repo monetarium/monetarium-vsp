@@ -6,6 +6,7 @@ package webapi
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"time"
 
@@ -18,6 +19,10 @@ import (
 	"github.com/monetarium/monetarium-vsp/rpc"
 	"github.com/monetarium/monetarium-vsp/types"
 )
+
+// errFeeReceived is returned if a ticket already has a fee tx which has not
+// failed.
+var errFeeReceived = errors.New("fee tx already received")
 
 // payFee is the handler for "POST /api/v3/payfee".
 func (w *WebAPI) payFee(c *gin.Context) {
@@ -49,9 +54,7 @@ func (w *WebAPI) payFee(c *gin.Context) {
 	}
 
 	// Respond early if we already have the fee tx for this ticket.
-	if ticket.FeeTxStatus == database.FeeReceieved ||
-		ticket.FeeTxStatus == database.FeeBroadcast ||
-		ticket.FeeTxStatus == database.FeeConfirmed {
+	if ticket.FeeReceived() {
 		w.log.Warnf("%s: Fee tx already received (clientIP=%s, ticketHash=%s)",
 			funcName, c.ClientIP(), ticket.Hash)
 		w.sendError(types.ErrFeeAlreadyReceived, c)
@@ -220,26 +223,40 @@ func (w *WebAPI) payFee(c *gin.Context) {
 	// pays sufficient fees to the expected address. Proceed to update the
 	// database, and if the ticket is confirmed broadcast the fee transaction.
 
-	ticket.VotingWIF = votingWIF.String()
-	ticket.FeeTxHex = request.FeeTx
-	ticket.FeeTxHash = feeTx.TxHash().String()
-	ticket.FeeTxStatus = database.FeeReceieved
+	err = w.db.ModifyTicket(ticket.Hash, func(t *database.Ticket) error {
+		// The ticket may have changed since the check at the top of this func.
+		if t.FeeReceived() {
+			return errFeeReceived
+		}
 
-	if validVoteChoices {
-		ticket.VoteChoices = request.VoteChoices
+		t.VotingWIF = votingWIF.String()
+		t.FeeTxHex = request.FeeTx
+		t.FeeTxHash = feeTx.TxHash().String()
+		t.FeeTxStatus = database.FeeReceieved
+
+		if validVoteChoices {
+			t.VoteChoices = request.VoteChoices
+		}
+
+		if validTSpend {
+			t.TSpendPolicy = request.TSpendPolicy
+		}
+
+		if validTreasury {
+			t.TreasuryPolicy = request.TreasuryPolicy
+		}
+
+		ticket = *t
+		return nil
+	})
+	if errors.Is(err, errFeeReceived) {
+		w.log.Warnf("%s: Fee tx already received (clientIP=%s, ticketHash=%s)",
+			funcName, c.ClientIP(), ticket.Hash)
+		w.sendError(types.ErrFeeAlreadyReceived, c)
+		return
 	}
-
-	if validTSpend {
-		ticket.TSpendPolicy = request.TSpendPolicy
-	}
-
-	if validTreasury {
-		ticket.TreasuryPolicy = request.TreasuryPolicy
-	}
-
-	err = w.db.UpdateTicket(ticket)
 	if err != nil {
-		w.log.Errorf("%s: db.UpdateTicket error, failed to set fee tx (ticketHash=%s): %v",
+		w.log.Errorf("%s: db.ModifyTicket error, failed to set fee tx (ticketHash=%s): %v",
 			funcName, ticket.Hash, err)
 		w.sendError(types.ErrInternalError, c)
 		return
@@ -250,40 +267,57 @@ func (w *WebAPI) payFee(c *gin.Context) {
 
 	if ticket.Confirmed {
 		err = mondClient.SendRawTransaction(request.FeeTx)
-		if err != nil {
-			w.log.Errorf("%s: mond.SendRawTransaction for fee tx failed (ticketHash=%s): %v",
-				funcName, ticket.Hash, err)
-
-			ticket.FeeTxStatus = database.FeeError
-
-			// Send the client an explicit error if the issue is unknown outputs.
-			if rpc.ErrOrphan.MatchString(err.Error()) {
-				w.sendError(types.ErrCannotBroadcastFeeUnknownOutputs, c)
-			} else {
-				w.sendError(types.ErrCannotBroadcastFee, c)
-			}
-
-			err = w.db.UpdateTicket(ticket)
+		switch {
+		case err == nil:
+			_, err = w.db.SetFeeTxStatus(ticket.Hash, ticket.FeeTxHash, database.FeeReceieved, database.FeeBroadcast)
 			if err != nil {
-				w.log.Errorf("%s: db.UpdateTicket error, failed to set fee tx error (ticketHash=%s): %v",
+				w.log.Errorf("%s: db.SetFeeTxStatus error, failed to set fee tx as broadcast (ticketHash=%s): %v",
 					funcName, ticket.Hash, err)
+				w.sendError(types.ErrInternalError, c)
+				return
 			}
 
-			return
-		}
+			w.log.Debugf("%s: Fee tx broadcast for ticket (ticketHash=%s, feeHash=%s)",
+				funcName, ticket.Hash, ticket.FeeTxHash)
 
-		ticket.FeeTxStatus = database.FeeBroadcast
-
-		err = w.db.UpdateTicket(ticket)
-		if err != nil {
-			w.log.Errorf("%s: db.UpdateTicket error, failed to set fee tx as broadcast (ticketHash=%s): %v",
+		case rpc.IsTxRejected(err):
+			w.log.Errorf("%s: Fee tx rejected by mond (ticketHash=%s): %v",
 				funcName, ticket.Hash, err)
-			w.sendError(types.ErrInternalError, c)
-			return
-		}
 
-		w.log.Debugf("%s: Fee tx broadcast for ticket (ticketHash=%s, feeHash=%s)",
-			funcName, ticket.Hash, ticket.FeeTxHash)
+			// The fee tx may have been accepted meanwhile, when it was broadcast
+			// on a new block. That is a success then.
+			accepted := false
+			dbErr := w.db.ModifyTicket(ticket.Hash, func(t *database.Ticket) error {
+				if t.FeeTxHash != ticket.FeeTxHash {
+					return nil
+				}
+				if t.FeeTxStatus == database.FeeReceieved {
+					t.FeeTxStatus = database.FeeError
+				}
+				accepted = t.FeeTxStatus != database.FeeError
+				return nil
+			})
+			if dbErr != nil {
+				w.log.Errorf("%s: db.ModifyTicket error, failed to set fee tx error (ticketHash=%s): %v",
+					funcName, ticket.Hash, dbErr)
+			}
+
+			if !accepted {
+				// Send the client an explicit error if the issue is unknown outputs.
+				if rpc.ErrOrphan.MatchString(err.Error()) {
+					w.sendError(types.ErrCannotBroadcastFeeUnknownOutputs, c)
+				} else {
+					w.sendError(types.ErrCannotBroadcastFee, c)
+				}
+				return
+			}
+
+		default:
+			// It is not known whether mond has the fee tx. The fee tx is stored,
+			// and is broadcast again on the next block.
+			w.log.Errorf("%s: mond.SendRawTransaction for fee tx failed, will retry (ticketHash=%s): %v",
+				funcName, ticket.Hash, err)
+		}
 	}
 
 	// Send success response to client.

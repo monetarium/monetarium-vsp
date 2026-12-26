@@ -21,6 +21,12 @@ const (
 	// ticket purchase or a fee transaction to be final.
 	requiredConfs = 6
 
+	// unknownTicketRetention is how long an unconfirmed ticket which is unknown to
+	// mond is kept after its fee expired. mond forgets a ticket which is not mined
+	// when it is restarted, and at the latest 288 blocks after it was received, but
+	// the ticket can still be mined from the mempools of other nodes.
+	unknownTicketRetention = 7 * 24 * time.Hour
+
 	// consistencyInterval is the time period between wallet consistency checks.
 	consistencyInterval = 30 * time.Minute
 

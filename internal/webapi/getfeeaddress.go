@@ -94,10 +94,7 @@ func (w *WebAPI) feeAddress(c *gin.Context) {
 	ticketHash := request.TicketHash
 
 	// Respond early if we already have the fee tx for this ticket.
-	if knownTicket &&
-		(ticket.FeeTxStatus == database.FeeReceieved ||
-			ticket.FeeTxStatus == database.FeeBroadcast ||
-			ticket.FeeTxStatus == database.FeeConfirmed) {
+	if knownTicket && ticket.FeeReceived() {
 		w.log.Warnf("%s: Fee tx already received (clientIP=%s, ticketHash=%s)",
 			funcName, c.ClientIP(), ticket.Hash)
 		w.sendError(types.ErrFeeAlreadyReceived, c)
@@ -141,9 +138,13 @@ func (w *WebAPI) feeAddress(c *gin.Context) {
 			ticket.FeeExpiration = now.Add(feeAddressExpiration).Unix()
 			ticket.FeeAmount = int64(newFee)
 
-			err = w.db.UpdateTicket(ticket)
+			err = w.db.ModifyTicket(ticket.Hash, func(t *database.Ticket) error {
+				t.FeeExpiration = ticket.FeeExpiration
+				t.FeeAmount = ticket.FeeAmount
+				return nil
+			})
 			if err != nil {
-				w.log.Errorf("%s: db.UpdateTicket error, failed to update fee expiry (ticketHash=%s): %v",
+				w.log.Errorf("%s: db.ModifyTicket error, failed to update fee expiry (ticketHash=%s): %v",
 					funcName, ticket.Hash, err)
 				w.sendError(types.ErrInternalError, c)
 				return

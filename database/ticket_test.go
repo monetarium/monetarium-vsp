@@ -158,6 +158,61 @@ func testUpdateTicket(t *testing.T) {
 	}
 }
 
+func testSetFeeTxStatus(t *testing.T) {
+	ticket := exampleTicket()
+	ticket.FeeTxStatus = FeeError
+	err := db.InsertNewTicket(ticket)
+	if err != nil {
+		t.Fatalf("error storing ticket in database: %v", err)
+	}
+
+	erroredFees := func() int {
+		t.Helper()
+		errored, err := db.GetErroredFees()
+		if err != nil {
+			t.Fatalf("error getting errored fees: %v", err)
+		}
+		return len(errored)
+	}
+	if got := erroredFees(); got != 1 {
+		t.Fatalf("expected 1 errored fee, got %d", got)
+	}
+
+	// Nothing should change if the ticket has another fee tx or another status.
+	updated, err := db.SetFeeTxStatus(ticket.Hash, "other fee tx", FeeError, FeeBroadcast)
+	if err != nil || updated {
+		t.Fatalf("expected no update for another fee tx, got updated=%t, err=%v", updated, err)
+	}
+	updated, err = db.SetFeeTxStatus(ticket.Hash, ticket.FeeTxHash, FeeReceieved, FeeBroadcast)
+	if err != nil || updated {
+		t.Fatalf("expected no update for another status, got updated=%t, err=%v", updated, err)
+	}
+
+	updated, err = db.SetFeeTxStatus(ticket.Hash, ticket.FeeTxHash, FeeError, FeeBroadcast)
+	if err != nil || !updated {
+		t.Fatalf("expected update, got updated=%t, err=%v", updated, err)
+	}
+	if got := erroredFees(); got != 0 {
+		t.Fatalf("expected no errored fees, got %d", got)
+	}
+
+	// Only the status should have changed.
+	ticket.FeeTxStatus = FeeBroadcast
+	retrieved, _, err := db.GetTicketByHash(ticket.Hash)
+	if err != nil {
+		t.Fatalf("error retrieving ticket by ticket hash: %v", err)
+	}
+	if !reflect.DeepEqual(retrieved, ticket) {
+		t.Fatal("retrieved ticket value didnt match expected")
+	}
+
+	// Updating a non-existent ticket should fail.
+	_, err = db.SetFeeTxStatus("doesnt exist", ticket.FeeTxHash, FeeBroadcast, FeeError)
+	if err == nil {
+		t.Fatal("expected an error updating a ticket with non-existent hash")
+	}
+}
+
 func testTicketFeeExpired(t *testing.T) {
 	ticket := exampleTicket()
 
@@ -173,6 +228,27 @@ func testTicketFeeExpired(t *testing.T) {
 	ticket.FeeExpiration = hourBefore
 	if !ticket.FeeExpired() {
 		t.Fatal("expected ticket to be expired")
+	}
+}
+
+func testUnconfirmedTickets(t *testing.T) {
+	unconfirmed, confirmed := exampleTicket(), exampleTicket()
+	confirmed.Confirmed = true
+	for _, ticket := range []Ticket{unconfirmed, confirmed} {
+		if err := db.InsertNewTicket(ticket); err != nil {
+			t.Fatalf("error storing ticket in database: %v", err)
+		}
+	}
+
+	got, err := db.GetUnconfirmedTickets()
+	if err != nil {
+		t.Fatalf("error getting unconfirmed tickets: %v", err)
+	}
+
+	// The other fields should not be loaded.
+	want := TicketList{{Hash: unconfirmed.Hash, FeeExpiration: unconfirmed.FeeExpiration}}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("expected %+v, got %+v", want, got)
 	}
 }
 

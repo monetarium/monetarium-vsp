@@ -196,7 +196,8 @@ Clients can check the status of a ticket at any time after calling
 
 If `feetxstatus` is `error`, the client needs to provide a new fee transaction
 using `/payfee`. The VSP will only add a ticket to the voting wallets once
-its `feetxstatus` is `confirmed`.
+its `feetxstatus` is `confirmed`. `feetxstatus` can return from `error` to
+`broadcast` if the VSP finds the fee transaction on the network later.
 
 - `POST /api/v3/ticketstatus`
 

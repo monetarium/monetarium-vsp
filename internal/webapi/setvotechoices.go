@@ -122,21 +122,24 @@ func (w *WebAPI) setVoteChoices(c *gin.Context) {
 	// Update voting preferences in the database before updating the wallets. DB
 	// is the source of truth, and also is less likely to error.
 
-	for newAgenda, newChoice := range request.VoteChoices {
-		ticket.VoteChoices[newAgenda] = newChoice
-	}
+	err = w.db.ModifyTicket(ticket.Hash, func(t *database.Ticket) error {
+		for newAgenda, newChoice := range request.VoteChoices {
+			t.VoteChoices[newAgenda] = newChoice
+		}
 
-	for newTSpend, newChoice := range request.TSpendPolicy {
-		ticket.TSpendPolicy[newTSpend] = newChoice
-	}
+		for newTSpend, newChoice := range request.TSpendPolicy {
+			t.TSpendPolicy[newTSpend] = newChoice
+		}
 
-	for newTreasuryKey, newChoice := range request.TreasuryPolicy {
-		ticket.TreasuryPolicy[newTreasuryKey] = newChoice
-	}
+		for newTreasuryKey, newChoice := range request.TreasuryPolicy {
+			t.TreasuryPolicy[newTreasuryKey] = newChoice
+		}
 
-	err = w.db.UpdateTicket(ticket)
+		ticket = *t
+		return nil
+	})
 	if err != nil {
-		w.log.Errorf("%s: db.UpdateTicket error, failed to set consensus vote choices (ticketHash=%s): %v",
+		w.log.Errorf("%s: db.ModifyTicket error, failed to set consensus vote choices (ticketHash=%s): %v",
 			funcName, ticket.Hash, err)
 		w.sendError(types.ErrInternalError, c)
 		return

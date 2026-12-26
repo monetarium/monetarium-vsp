@@ -8,8 +8,9 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"time"
 
-	"github.com/jrick/wsrpc/v2"
+	mondtypes "github.com/monetarium/monetarium-node/rpc/jsonrpc/types"
 	"github.com/monetarium/monetarium-vsp/database"
 	"github.com/monetarium/monetarium-vsp/rpc"
 )
@@ -26,26 +27,51 @@ func (v *Vspm) update(ctx context.Context) {
 		return
 	}
 
-	// Step 1/4: Update the database with any tickets which now have 6+
+	v.updateTickets(ctx, mondClient)
+}
+
+func (v *Vspm) updateTickets(ctx context.Context, mondClient *rpc.MondRPC) {
+	const funcName = "updateTickets"
+
+	// Transactions and tickets which mond does not know are given up below, so
+	// wait until it knows all of the mined ones.
+	synced, err := mondClient.IsSynced()
+	if err != nil {
+		v.log.Errorf("%s: mond.IsSynced error: %v", funcName, err)
+		return
+	}
+	if !synced {
+		v.log.Warnf("%s: mond is not synced yet, skipping update", funcName)
+		return
+	}
+
+	// Step 1/5: Update the database with any tickets which now have 6+
 	// confirmations.
 	v.updateUnconfirmed(ctx, mondClient)
 	if ctx.Err() != nil {
 		return
 	}
 
-	// Step 2/4: Broadcast fee tx for tickets which are confirmed.
+	// Step 2/5: Broadcast fee tx for tickets which are confirmed.
 	v.broadcastFees(ctx, mondClient)
 	if ctx.Err() != nil {
 		return
 	}
 
-	// Step 3/4: Add tickets with confirmed fees to voting wallets.
+	// Step 3/5: Resume processing of fees which were given up but which mond
+	// knows after all.
+	v.recoverFees(ctx, mondClient)
+	if ctx.Err() != nil {
+		return
+	}
+
+	// Step 4/5: Add tickets with confirmed fees to voting wallets.
 	v.addToWallets(ctx, mondClient)
 	if ctx.Err() != nil {
 		return
 	}
 
-	// Step 4/4: Set ticket outcome in database if any tickets are
+	// Step 5/5: Set ticket outcome in database if any tickets are
 	// voted/revoked.
 	v.setOutcomes(ctx, mondClient)
 	if ctx.Err() != nil {
@@ -70,12 +96,17 @@ func (v *Vspm) updateUnconfirmed(ctx context.Context, mondClient *rpc.MondRPC) {
 
 		tktTx, err := mondClient.GetRawTransaction(ticket.Hash)
 		if err != nil {
-			// ErrNoTxInfo here probably indicates a tx which was never mined
-			// and has been removed from the mempool. For example, a ticket
-			// purchase tx close to an sdiff change, or a ticket purchase tx
-			// which expired. Remove it from the db.
-			var e *wsrpc.Error
-			if errors.As(err, &e) && e.Code == rpc.ErrNoTxInfo {
+			// If mond does not know the ticket, it probably was never mined and
+			// has been removed from the mempool. For example, a ticket purchase tx
+			// close to an sdiff change, or a ticket purchase tx which expired. But
+			// it can also mean that mond was restarted and lost its mempool, so
+			// only remove the ticket from the db after some time. Until then the
+			// fee tx and the alternate signing address are needed if it is mined.
+			if rpc.IsNoTxInfo(err) {
+				if time.Since(time.Unix(ticket.FeeExpiration, 0)) < unknownTicketRetention {
+					continue
+				}
+
 				v.log.Infof("Removing unconfirmed ticket from db - no information available "+
 					"about transaction (ticketHash=%s)", ticket.Hash)
 
@@ -83,6 +114,7 @@ func (v *Vspm) updateUnconfirmed(ctx context.Context, mondClient *rpc.MondRPC) {
 				if err != nil {
 					v.log.Errorf("%s: db.DeleteTicket error (ticketHash=%s): %v",
 						funcName, ticket.Hash, err)
+					continue
 				}
 
 				// This will not error if an alternate signing address does not
@@ -101,11 +133,13 @@ func (v *Vspm) updateUnconfirmed(ctx context.Context, mondClient *rpc.MondRPC) {
 		}
 
 		if tktTx.Confirmations >= requiredConfs {
-			ticket.PurchaseHeight = tktTx.BlockHeight
-			ticket.Confirmed = true
-			err = v.db.UpdateTicket(ticket)
+			err = v.db.ModifyTicket(ticket.Hash, func(t *database.Ticket) error {
+				t.PurchaseHeight = tktTx.BlockHeight
+				t.Confirmed = true
+				return nil
+			})
 			if err != nil {
-				v.log.Errorf("%s: db.UpdateTicket error, failed to set ticket as confirmed (ticketHash=%s): %v",
+				v.log.Errorf("%s: db.ModifyTicket error, failed to set ticket as confirmed (ticketHash=%s): %v",
 					funcName, ticket.Hash, err)
 				continue
 			}
@@ -131,22 +165,169 @@ func (v *Vspm) broadcastFees(ctx context.Context, mondClient *rpc.MondRPC) {
 		}
 
 		err = mondClient.SendRawTransaction(ticket.FeeTxHex)
-		if err != nil {
-			v.log.Errorf("%s: mond.SendRawTransaction for fee tx failed (ticketHash=%s): %v",
-				funcName, ticket.Hash, err)
-			ticket.FeeTxStatus = database.FeeError
-		} else {
+		switch {
+		case err == nil:
 			v.log.Infof("Fee tx broadcast for ticket (ticketHash=%s, feeHash=%s)",
 				ticket.Hash, ticket.FeeTxHash)
-			ticket.FeeTxStatus = database.FeeBroadcast
-		}
-
-		err = v.db.UpdateTicket(ticket)
-		if err != nil {
-			v.log.Errorf("%s: db.UpdateTicket error, failed to set fee tx as broadcast (ticketHash=%s): %v",
+			v.setFeeTxStatus(ticket, database.FeeBroadcast)
+		case rpc.IsTxRejected(err):
+			v.log.Errorf("%s: Fee tx rejected by mond (ticketHash=%s): %v",
+				funcName, ticket.Hash, err)
+			v.setFeeTxStatus(ticket, database.FeeError)
+		default:
+			v.log.Errorf("%s: mond.SendRawTransaction for fee tx failed, will retry (ticketHash=%s): %v",
 				funcName, ticket.Hash, err)
 		}
 	}
+}
+
+// setFeeTxStatus changes the fee tx status of a ticket in the database, unless
+// the ticket got another fee tx or fee tx status since it was read. Returns true
+// if the status was changed.
+func (v *Vspm) setFeeTxStatus(ticket database.Ticket, status database.FeeStatus) bool {
+	updated, err := v.db.SetFeeTxStatus(ticket.Hash, ticket.FeeTxHash, ticket.FeeTxStatus, status)
+	if err != nil {
+		v.log.Errorf("db.SetFeeTxStatus error, failed to set fee tx status to %s (ticketHash=%s): %v",
+			status, ticket.Hash, err)
+	}
+	return updated
+}
+
+// recoverFees finds fee transactions with error status which mond knows after
+// all, either because they were given up too early or because they reached the
+// network in another way, and sets them back to broadcast. Otherwise the ticket
+// would not be added to voting wallets.
+func (v *Vspm) recoverFees(ctx context.Context, mondClient *rpc.MondRPC) {
+	const funcName = "recoverFees"
+
+	errored, err := v.db.GetErroredFees()
+	if err != nil {
+		v.log.Errorf("%s: db.GetErroredFees error: %v", funcName, err)
+		return
+	}
+	if len(errored) == 0 {
+		return
+	}
+
+	bestBlock, err := mondClient.GetBlockCount()
+	if err != nil {
+		v.log.Errorf("%s: mond.GetBlockCount error: %v", funcName, err)
+		return
+	}
+
+	for _, ticket := range errored {
+		// Exit early if context has been canceled.
+		if ctx.Err() != nil {
+			return
+		}
+
+		// Skip tickets which can no longer vote.
+		maturityHeight := ticket.PurchaseHeight + int64(v.network.TicketMaturity)
+		if bestBlock > maturityHeight+int64(v.network.TicketExpiry) {
+			continue
+		}
+		if bestBlock >= maturityHeight {
+			live, err := mondClient.ExistsLiveTicket(ticket.Hash)
+			if err != nil {
+				v.log.Errorf("%s: mond.ExistsLiveTicket error (ticketHash=%s): %v",
+					funcName, ticket.Hash, err)
+				continue
+			}
+			if !live {
+				continue
+			}
+		}
+
+		_, err = mondClient.GetRawTransaction(ticket.FeeTxHash)
+		if err != nil {
+			if !rpc.IsNoTxInfo(err) {
+				v.log.Errorf("%s: mond.GetRawTransaction for fee tx failed (feeTxHash=%s, ticketHash=%s): %v",
+					funcName, ticket.FeeTxHash, ticket.Hash, err)
+			}
+			continue
+		}
+
+		if v.setFeeTxStatus(ticket, database.FeeBroadcast) {
+			v.log.Infof("Recovered fee tx which had error status (ticketHash=%s, feeHash=%s)",
+				ticket.Hash, ticket.FeeTxHash)
+		}
+	}
+}
+
+// confirmFee checks the broadcast fee tx of a ticket. If it has enough
+// confirmations, the fee is set to confirmed, ticket is updated to match the
+// database, and the ticket tx is returned. Otherwise nil is returned.
+func (v *Vspm) confirmFee(mondClient *rpc.MondRPC, ticket *database.Ticket) *mondtypes.TxRawResult {
+	const funcName = "confirmFee"
+
+	feeTx, err := mondClient.GetRawTransaction(ticket.FeeTxHash)
+	if rpc.IsNoTxInfo(err) {
+		v.resendFee(mondClient, *ticket)
+		return nil
+	}
+	if err != nil {
+		v.log.Errorf("%s: mond.GetRawTransaction for fee tx failed, will retry (feeTxHash=%s, ticketHash=%s): %v",
+			funcName, ticket.FeeTxHash, ticket.Hash, err)
+		return nil
+	}
+
+	if feeTx.Confirmations < requiredConfs {
+		return nil
+	}
+
+	// Get the ticket before the fee is set to confirmed, because a confirmed fee
+	// is not looked at again.
+	rawTicket, err := mondClient.GetRawTransaction(ticket.Hash)
+	if err != nil {
+		v.log.Errorf("%s: mond.GetRawTransaction for ticket failed, will retry (ticketHash=%s): %v",
+			funcName, ticket.Hash, err)
+		return nil
+	}
+
+	err = v.db.ModifyTicket(ticket.Hash, func(t *database.Ticket) error {
+		// We no longer need the hex once the tx is confirmed on-chain.
+		t.FeeTxHex = ""
+		t.FeeTxStatus = database.FeeConfirmed
+		*ticket = *t
+		return nil
+	})
+	if err != nil {
+		v.log.Errorf("%s: db.ModifyTicket error, failed to set fee tx as confirmed (ticketHash=%s): %v",
+			funcName, ticket.Hash, err)
+		return nil
+	}
+	v.log.Infof("Fee tx confirmed (ticketHash=%s)", ticket.Hash)
+
+	return rawTicket
+}
+
+// resendFee broadcasts a fee tx which was broadcast before but is no longer
+// known to mond, for example because mond was restarted and lost its mempool. The
+// fee is given up only if mond does not accept it again.
+func (v *Vspm) resendFee(mondClient *rpc.MondRPC, ticket database.Ticket) {
+	const funcName = "resendFee"
+
+	err := mondClient.SendRawTransaction(ticket.FeeTxHex)
+	if err == nil {
+		// Look it up again, because mond reports any rejected tx as a duplicate
+		// if it was mined recently, even if its block has been disconnected.
+		_, err = mondClient.GetRawTransaction(ticket.FeeTxHash)
+		if err == nil {
+			v.log.Infof("Fee tx was unknown to mond and has been broadcast again (ticketHash=%s, feeHash=%s)",
+				ticket.Hash, ticket.FeeTxHash)
+			return
+		}
+	}
+
+	if rpc.IsTxRejected(err) || rpc.IsNoTxInfo(err) {
+		v.log.Errorf("%s: Fee tx is unknown to mond and was not accepted again (ticketHash=%s, feeHash=%s): %v",
+			funcName, ticket.Hash, ticket.FeeTxHash, err)
+		v.setFeeTxStatus(ticket, database.FeeError)
+		return
+	}
+
+	v.log.Errorf("%s: Fee tx is unknown to mond and broadcasting it again failed, will retry (ticketHash=%s, feeHash=%s): %v",
+		funcName, ticket.Hash, ticket.FeeTxHash, err)
 }
 
 func (v *Vspm) addToWallets(ctx context.Context, mondClient *rpc.MondRPC) {
@@ -174,43 +355,9 @@ func (v *Vspm) addToWallets(ctx context.Context, mondClient *rpc.MondRPC) {
 			return
 		}
 
-		feeTx, err := mondClient.GetRawTransaction(ticket.FeeTxHash)
-		if err != nil {
-			v.log.Errorf("%s: mond.GetRawTransaction for fee tx failed (feeTxHash=%s, ticketHash=%s): %v",
-				funcName, ticket.FeeTxHash, ticket.Hash, err)
-
-			ticket.FeeTxStatus = database.FeeError
-			err = v.db.UpdateTicket(ticket)
-			if err != nil {
-				v.log.Errorf("%s: db.UpdateTicket error, failed to set fee tx status to error (ticketHash=%s): %v",
-					funcName, ticket.Hash, err)
-			}
-			continue
-		}
-
-		// If fee is confirmed, update the database and add ticket to voting
-		// wallets.
-		if feeTx.Confirmations >= requiredConfs {
-			// We no longer need the hex once the tx is confirmed on-chain.
-			ticket.FeeTxHex = ""
-			ticket.FeeTxStatus = database.FeeConfirmed
-			err = v.db.UpdateTicket(ticket)
-			if err != nil {
-				v.log.Errorf("%s: db.UpdateTicket error, failed to set fee tx as confirmed (ticketHash=%s): %v",
-					funcName, ticket.Hash, err)
-				continue
-			}
-			v.log.Infof("Fee tx confirmed (ticketHash=%s)", ticket.Hash)
-
-			// Add ticket to the voting wallet.
-
-			rawTicket, err := mondClient.GetRawTransaction(ticket.Hash)
-			if err != nil {
-				v.log.Errorf("%s: mond.GetRawTransaction for ticket failed (ticketHash=%s): %v",
-					funcName, ticket.Hash, err)
-				continue
-			}
-
+		// If fee is confirmed, add ticket to voting wallets.
+		rawTicket := v.confirmFee(mondClient, &ticket)
+		if rawTicket != nil {
 			// Count how many wallets the ticket is added to for logging.
 			added := 0
 			for _, walletClient := range walletClients {

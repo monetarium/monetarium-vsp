@@ -130,6 +130,13 @@ func (t *Ticket) FeeExpired() bool {
 	return now.After(time.Unix(t.FeeExpiration, 0))
 }
 
+// FeeReceived returns true if the ticket has a fee tx which has not failed.
+func (t *Ticket) FeeReceived() bool {
+	return t.FeeTxStatus == FeeReceieved ||
+		t.FeeTxStatus == FeeBroadcast ||
+		t.FeeTxStatus == FeeConfirmed
+}
+
 // InsertNewTicket will insert the provided ticket into the database. Returns an
 // error if either the ticket hash or fee address already exist.
 func (vdb *VspDatabase) InsertNewTicket(ticket Ticket) error {
@@ -274,6 +281,48 @@ func (vdb *VspDatabase) UpdateTicket(ticket Ticket) error {
 	})
 }
 
+// ModifyTicket applies modify to the ticket currently stored in the database and
+// stores the result. Unlike UpdateTicket, it does not undo changes made to the
+// ticket since the caller read it. Nothing is stored if modify returns an error,
+// and that error is returned.
+func (vdb *VspDatabase) ModifyTicket(ticketHash string, modify func(*Ticket) error) error {
+	return vdb.db.Update(func(tx *bolt.Tx) error {
+		bkt := tx.Bucket(vspBktK).Bucket(ticketBktK).Bucket([]byte(ticketHash))
+		if bkt == nil {
+			return fmt.Errorf("ticket does not exist with hash %s", ticketHash)
+		}
+
+		ticket, err := getTicketFromBkt(bkt)
+		if err != nil {
+			return fmt.Errorf("could not get ticket: %w", err)
+		}
+
+		err = modify(&ticket)
+		if err != nil {
+			return err
+		}
+
+		return putTicketInBucket(bkt, ticket)
+	})
+}
+
+// SetFeeTxStatus changes the fee tx status of a ticket, and nothing else, if the
+// ticket still has the provided fee tx and is still in status from. Returns
+// false if it does not, which means that the ticket was updated since the caller
+// read it.
+func (vdb *VspDatabase) SetFeeTxStatus(ticketHash, feeTxHash string, from, to FeeStatus) (bool, error) {
+	var updated bool
+	err := vdb.ModifyTicket(ticketHash, func(t *Ticket) error {
+		if t.FeeTxHash == feeTxHash && t.FeeTxStatus == from {
+			t.FeeTxStatus = to
+			updated = true
+		}
+		return nil
+	})
+
+	return updated && err == nil, err
+}
+
 func (vdb *VspDatabase) GetTicketByHash(ticketHash string) (Ticket, bool, error) {
 	var ticket Ticket
 	var found bool
@@ -345,11 +394,26 @@ func (vdb *VspDatabase) CountTickets() (int64, int64, int64, int64, error) {
 	return voting, voted, expired, missed, err
 }
 
-// GetUnconfirmedTickets returns tickets which are not yet confirmed.
+// GetUnconfirmedTickets returns tickets which are not yet confirmed. Only their
+// Hash and FeeExpiration are set.
 func (vdb *VspDatabase) GetUnconfirmedTickets() (TicketList, error) {
-	return vdb.filterTickets(func(t *bolt.Bucket) bool {
-		return !bytesToBool(t.Get(confirmedK))
+	var tickets TicketList
+	err := vdb.db.View(func(tx *bolt.Tx) error {
+		ticketBkt := tx.Bucket(vspBktK).Bucket(ticketBktK)
+
+		return ticketBkt.ForEachBucket(func(k []byte) error {
+			tktBkt := ticketBkt.Bucket(k)
+			if !bytesToBool(tktBkt.Get(confirmedK)) {
+				tickets = append(tickets, Ticket{
+					Hash:          string(tktBkt.Get(hashK)),
+					FeeExpiration: bytesToInt64(tktBkt.Get(feeExpirationK)),
+				})
+			}
+			return nil
+		})
 	})
+
+	return tickets, err
 }
 
 // GetPendingFees returns tickets which are confirmed and have a fee tx which is
@@ -365,6 +429,13 @@ func (vdb *VspDatabase) GetPendingFees() (TicketList, error) {
 func (vdb *VspDatabase) GetUnconfirmedFees() (TicketList, error) {
 	return vdb.filterTickets(func(t *bolt.Bucket) bool {
 		return FeeStatus(t.Get(feeTxStatusK)) == FeeBroadcast
+	})
+}
+
+// GetErroredFees returns tickets with a fee tx in error status.
+func (vdb *VspDatabase) GetErroredFees() (TicketList, error) {
+	return vdb.filterTickets(func(t *bolt.Bucket) bool {
+		return FeeStatus(t.Get(feeTxStatusK)) == FeeError
 	})
 }
 
